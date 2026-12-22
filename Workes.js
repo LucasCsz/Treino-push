@@ -2,6 +2,7 @@
 // Precisa de: banco D1 ligado com o nome DB e um gatilho Cron "* * * * *" (a cada minuto).
 // As chaves das notificações são criadas sozinhas no primeiro uso.
 // Também guarda as contas (login) e o treino de cada pessoa.
+// IA (opcional): ligue o Workers AI com o nome AI para usar "Montar com IA".
 
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type,authorization" };
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store", ...CORS } });
@@ -16,6 +17,7 @@ export default {
     if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub, accounts: true });
     if (path === "/api/data") return dataRoute(req, env);
     if (path.startsWith("/api/auth/")) return authRoute(req, env, path.slice(10));
+    if (path === "/api/ai/plan") return aiRoute(req, env);
     if (req.method !== "POST" || !path.startsWith("/api/")) return json({ error: "rota" }, 404);
     let b = {};
     try { b = await req.json(); } catch {}
@@ -253,4 +255,28 @@ async function dataRoute(req, env) {
     return json({ ok: true, upd });
   }
   return json({ error: "Método inválido" }, 405);
+}
+
+// ---------- IA: montar treino ----------
+const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+async function aiRoute(req, env) {
+  if (req.method !== "POST") return json({ error: "Método inválido" }, 405);
+  if (!env.AI) return json({ error: "A IA ainda não está ligada no servidor. No Cloudflare, adicione o Workers AI com o nome AI." }, 503);
+  let b = {};
+  try { b = await req.json(); } catch {}
+  const system = String(b.system || "").slice(0, 14000), prompt = String(b.prompt || "").slice(0, 1500);
+  if (!system || !prompt || !system.includes("Catálogo")) return json({ error: "Pedido inválido" }, 400);
+  const uid = await whoami(req, env);
+  const who = uid ? "u:" + uid : "ip:" + (req.headers.get("cf-connecting-ip") || "x");
+  const key = "ai:" + who, now = Date.now(), day = 24 * 3600 * 1000, max = uid ? 20 : 6;
+  const r = await env.DB.prepare("SELECT n,until FROM attempts WHERE k=?").bind(key).first();
+  if (r && r.until > now && r.n >= max) return json({ error: `Limite de ${max} treinos com IA por dia atingido. Tente amanhã${uid ? "" : " ou entre na sua conta"}.` }, 429);
+  await env.DB.prepare("INSERT INTO attempts(k,n,until) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN until<? THEN 1 ELSE n+1 END, until=CASE WHEN until<? THEN ? ELSE until END").bind(key, now + day, now, now, now + day).run();
+  try {
+    const out = await env.AI.run(AI_MODEL, { messages: [{ role: "system", content: system }, { role: "user", content: prompt }], max_tokens: 2600, temperature: 0.6 });
+    const text = typeof out?.response === "string" ? out.response : JSON.stringify(out?.response ?? "");
+    return json({ ok: true, text });
+  } catch (e) {
+    return json({ error: "A IA não respondeu agora. Tente de novo em instantes." }, 502);
+  }
 }
