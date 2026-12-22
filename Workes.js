@@ -17,7 +17,8 @@ export default {
     if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub, accounts: true });
     if (path === "/api/data") return dataRoute(req, env);
     if (path.startsWith("/api/auth/")) return authRoute(req, env, path.slice(10));
-    if (path === "/api/ai/plan") return aiRoute(req, env);
+    if (path === "/api/ai/plan") return aiRoute(req, env, "plan");
+    if (path === "/api/ai/transcribe") return aiRoute(req, env, "transcribe");
     if (req.method !== "POST" || !path.startsWith("/api/")) return json({ error: "rota" }, 404);
     let b = {};
     try { b = await req.json(); } catch {}
@@ -259,23 +260,53 @@ async function dataRoute(req, env) {
 
 // ---------- IA: montar treino ----------
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-async function aiRoute(req, env) {
+const AI_VISION = "@cf/meta/llama-4-scout-17b-16e-instruct";
+const AI_STT = "@cf/openai/whisper-large-v3-turbo";
+async function aiQuota(req, env, kind, maxUser, maxGuest) {
+  const uid = await whoami(req, env);
+  const who = uid ? "u:" + uid : "ip:" + (req.headers.get("cf-connecting-ip") || "x");
+  const key = kind + ":" + who, now = Date.now(), day = 24 * 3600 * 1000, max = uid ? maxUser : maxGuest;
+  const r = await env.DB.prepare("SELECT n,until FROM attempts WHERE k=?").bind(key).first();
+  if (r && r.until > now && r.n >= max) return `Limite de ${max} por dia atingido. Tente amanhã${uid ? "" : " ou entre na sua conta"}.`;
+  await env.DB.prepare("INSERT INTO attempts(k,n,until) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN until<? THEN 1 ELSE n+1 END, until=CASE WHEN until<? THEN ? ELSE until END").bind(key, now + day, now, now, now + day).run();
+  return null;
+}
+const aiText = (out) => typeof out?.response === "string" ? out.response : (out?.response ? JSON.stringify(out.response) : (out?.choices?.[0]?.message?.content || ""));
+async function aiRoute(req, env, route) {
   if (req.method !== "POST") return json({ error: "Método inválido" }, 405);
   if (!env.AI) return json({ error: "A IA ainda não está ligada no servidor. No Cloudflare, adicione o Workers AI com o nome AI." }, 503);
   let b = {};
   try { b = await req.json(); } catch {}
-  const system = String(b.system || "").slice(0, 14000), prompt = String(b.prompt || "").slice(0, 1500);
+  if (route === "transcribe") {
+    const audio = String(b.audio || "");
+    if (!audio || audio.length > 11000000) return json({ error: "Áudio vazio ou longo demais (máx. uns 3 minutos)." }, 400);
+    const lim = await aiQuota(req, env, "ait", 60, 15);
+    if (lim) return json({ error: lim }, 429);
+    try {
+      const out = await env.AI.run(AI_STT, { audio, language: "pt", task: "transcribe" });
+      return json({ ok: true, text: String(out?.text || "").trim() });
+    } catch (e) {
+      return json({ error: "Não deu para transcrever esse áudio. Tente gravar de novo." }, 502);
+    }
+  }
+  const system = String(b.system || "").slice(0, 16000), prompt = String(b.prompt || "").slice(0, 16000);
   if (!system || !prompt || !system.includes("Catálogo")) return json({ error: "Pedido inválido" }, 400);
-  const uid = await whoami(req, env);
-  const who = uid ? "u:" + uid : "ip:" + (req.headers.get("cf-connecting-ip") || "x");
-  const key = "ai:" + who, now = Date.now(), day = 24 * 3600 * 1000, max = uid ? 20 : 6;
-  const r = await env.DB.prepare("SELECT n,until FROM attempts WHERE k=?").bind(key).first();
-  if (r && r.until > now && r.n >= max) return json({ error: `Limite de ${max} treinos com IA por dia atingido. Tente amanhã${uid ? "" : " ou entre na sua conta"}.` }, 429);
-  await env.DB.prepare("INSERT INTO attempts(k,n,until) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN until<? THEN 1 ELSE n+1 END, until=CASE WHEN until<? THEN ? ELSE until END").bind(key, now + day, now, now, now + day).run();
+  const images = (Array.isArray(b.images) ? b.images : []).filter((u) => typeof u === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(u) && u.length < 3000000).slice(0, 2);
+  const lim = await aiQuota(req, env, "ai", 20, 6);
+  if (lim) return json({ error: "Treinos com IA: " + lim }, 429);
+  let note = "";
+  if (images.length) {
+    try {
+      const content = [{ type: "text", text: prompt }, ...images.map((u) => ({ type: "image_url", image_url: { url: u } }))];
+      const out = await env.AI.run(AI_VISION, { messages: [{ role: "system", content: system }, { role: "user", content }], max_tokens: 2600, temperature: 0.6 });
+      const text = aiText(out);
+      if (text) return json({ ok: true, text });
+    } catch (e) {}
+    note = "Não consegui ler as imagens; usei só o texto e os outros arquivos.";
+  }
   try {
     const out = await env.AI.run(AI_MODEL, { messages: [{ role: "system", content: system }, { role: "user", content: prompt }], max_tokens: 2600, temperature: 0.6 });
-    const text = typeof out?.response === "string" ? out.response : JSON.stringify(out?.response ?? "");
-    return json({ ok: true, text });
+    return json({ ok: true, text: aiText(out), note });
   } catch (e) {
     return json({ error: "A IA não respondeu agora. Tente de novo em instantes." }, 502);
   }
