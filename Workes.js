@@ -1,8 +1,9 @@
 // Treino — servidor de notificações (cole este código no editor do Cloudflare Worker)
 // Precisa de: banco D1 ligado com o nome DB e um gatilho Cron "* * * * *" (a cada minuto).
 // As chaves das notificações são criadas sozinhas no primeiro uso.
+// Também guarda as contas (login) e o treino de cada pessoa.
 
-const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type" };
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type,authorization" };
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store", ...CORS } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
@@ -12,7 +13,9 @@ export default {
     const path = new URL(req.url).pathname.replace(/\/+$/, "");
     if (!env.DB) return json({ error: "Falta ligar o banco D1 com o nome DB" }, 500);
     await init(env);
-    if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub });
+    if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub, accounts: true });
+    if (path === "/api/data") return dataRoute(req, env);
+    if (path.startsWith("/api/auth/")) return authRoute(req, env, path.slice(10));
     if (req.method !== "POST" || !path.startsWith("/api/")) return json({ error: "rota" }, 404);
     let b = {};
     try { b = await req.json(); } catch {}
@@ -70,6 +73,10 @@ async function init(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS subs(id TEXT PRIMARY KEY, sub TEXT, tz INTEGER, daily TEXT, next INTEGER, subject TEXT)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS rest(id TEXT PRIMARY KEY, at INTEGER, title TEXT, body TEXT)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT, salt TEXT, hash TEXT, created INTEGER)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS sessions(tok TEXT PRIMARY KEY, uid TEXT, exp INTEGER)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS udata(uid TEXT PRIMARY KEY, data TEXT, upd INTEGER)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS attempts(k TEXT PRIMARY KEY, n INTEGER, until INTEGER)"),
   ]);
   ready = true;
 }
@@ -168,4 +175,82 @@ async function sendPush(env, rec, msg) {
   return r.status;
 }
 
-
+/* ---------- contas: cadastro, login e treino de cada pessoa ---------- */
+const ITER = 50000;
+async function pepper(env) {
+  let r = await env.DB.prepare("SELECT v FROM kv WHERE k='pepper'").first();
+  if (!r) { await env.DB.prepare("INSERT OR IGNORE INTO kv(k,v) VALUES('pepper',?)").bind(b64u(crypto.getRandomValues(new Uint8Array(32)))).run(); r = await env.DB.prepare("SELECT v FROM kv WHERE k='pepper'").first(); }
+  return r.v;
+}
+async function hashPw(env, pw, salt) {
+  const k = await crypto.subtle.importKey("raw", te.encode(pw + "\u0000" + (await pepper(env))), "PBKDF2", false, ["deriveBits"]);
+  return b64u(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64u(salt), iterations: ITER }, k, 256));
+}
+const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+async function newSession(env, uid) {
+  const tok = b64u(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.prepare("INSERT INTO sessions(tok,uid,exp) VALUES(?,?,?)").bind(await sha(tok), uid, Date.now() + 180 * 86400000).run();
+  return tok;
+}
+async function whoami(req, env) {
+  const m = (req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/);
+  if (!m) return null;
+  const s = await env.DB.prepare("SELECT uid,exp FROM sessions WHERE tok=?").bind(await sha(m[1])).first();
+  return s && s.exp > Date.now() ? s.uid : null;
+}
+async function limited(env, key) {
+  const r = await env.DB.prepare("SELECT n,until FROM attempts WHERE k=?").bind(key).first();
+  return r && r.until > Date.now() && r.n >= 8;
+}
+async function failed(env, key) {
+  const now = Date.now();
+  await env.DB.prepare("INSERT INTO attempts(k,n,until) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN until<? THEN 1 ELSE n+1 END, until=CASE WHEN until<? THEN ? ELSE until END").bind(key, now + 15 * 60000, now, now, now + 15 * 60000).run();
+}
+async function authRoute(req, env, route) {
+  if (req.method !== "POST") return json({ error: "Método inválido" }, 405);
+  let b = {};
+  try { b = await req.json(); } catch {}
+  if (route === "logout") {
+    const m = (req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/);
+    if (m) await env.DB.prepare("DELETE FROM sessions WHERE tok=?").bind(await sha(m[1])).run();
+    return json({ ok: true });
+  }
+  const email = String(b.email || "").trim().toLowerCase();
+  const pw = String(b.password || "");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return json({ error: "Digite um e-mail válido." }, 400);
+  if (pw.length < 6 || pw.length > 128) return json({ error: "A senha precisa ter pelo menos 6 caracteres." }, 400);
+  const ip = req.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "e:" + email) || await limited(env, "i:" + ip)) return json({ error: "Muitas tentativas. Espere 15 minutos e tente de novo." }, 429);
+  if (route === "register") {
+    const name = String(b.name || "").trim().slice(0, 40);
+    if (await env.DB.prepare("SELECT id FROM users WHERE email=?").bind(email).first()) { await failed(env, "i:" + ip); return json({ error: "Já existe uma conta com esse e-mail. Toque em Entrar." }, 409); }
+    const id = "u" + b64u(crypto.getRandomValues(new Uint8Array(12)));
+    const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
+    await env.DB.prepare("INSERT INTO users(id,email,name,salt,hash,created) VALUES(?,?,?,?,?,?)").bind(id, email, name, salt, await hashPw(env, pw, salt), Date.now()).run();
+    return json({ token: await newSession(env, id), user: { email, name } });
+  }
+  if (route === "login") {
+    const u = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(email).first();
+    if (!u || !same(await hashPw(env, pw, u.salt), u.hash)) { await failed(env, "e:" + email); await failed(env, "i:" + ip); return json({ error: "E-mail ou senha incorretos." }, 401); }
+    return json({ token: await newSession(env, u.id), user: { email: u.email, name: u.name } });
+  }
+  return json({ error: "rota" }, 404);
+}
+async function dataRoute(req, env) {
+  const uid = await whoami(req, env);
+  if (!uid) return json({ error: "Faça login de novo." }, 401);
+  if (req.method === "GET") {
+    const r = await env.DB.prepare("SELECT data,upd FROM udata WHERE uid=?").bind(uid).first();
+    return json(r ? { data: JSON.parse(r.data), upd: r.upd } : { data: null, upd: 0 });
+  }
+  if (req.method === "POST") {
+    const txt = await req.text();
+    if (txt.length > 900000) return json({ error: "Dados grandes demais" }, 413);
+    let b; try { b = JSON.parse(txt); } catch { return json({ error: "json" }, 400); }
+    if (!b.data || typeof b.data !== "object") return json({ error: "dados" }, 400);
+    const upd = Number(b.upd) || Date.now();
+    await env.DB.prepare("INSERT INTO udata(uid,data,upd) VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET data=excluded.data,upd=excluded.upd WHERE excluded.upd>=udata.upd").bind(uid, JSON.stringify(b.data), upd).run();
+    return json({ ok: true, upd });
+  }
+  return json({ error: "Método inválido" }, 405);
+}
