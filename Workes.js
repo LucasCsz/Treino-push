@@ -213,6 +213,19 @@ async function authRoute(req, env, route) {
   if (req.method !== "POST") return json({ error: "Método inválido" }, 405);
   let b = {};
   try { b = await req.json(); } catch {}
+  if (route === "delete") {
+    const uid = await whoami(req, env);
+    if (!uid) return json({ error: "Faça login de novo." }, 401);
+    if (await limited(env, "d:" + uid)) return json({ error: "Muitas tentativas. Espere 15 minutos e tente de novo." }, 429);
+    const u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(uid).first();
+    if (!u || !same(await hashPw(env, String(b.password || ""), u.salt), u.hash)) { await failed(env, "d:" + uid); return json({ error: "Senha incorreta." }, 401); }
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM udata WHERE uid=?").bind(uid),
+      env.DB.prepare("DELETE FROM sessions WHERE uid=?").bind(uid),
+      env.DB.prepare("DELETE FROM users WHERE id=?").bind(uid),
+    ]);
+    return json({ ok: true });
+  }
   if (route === "logout") {
     const m = (req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/);
     if (m) await env.DB.prepare("DELETE FROM sessions WHERE tok=?").bind(await sha(m[1])).run();
