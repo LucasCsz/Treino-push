@@ -14,7 +14,7 @@ export default {
     const path = new URL(req.url).pathname.replace(/\/+$/, "");
     if (!env.DB) return json({ error: "Falta ligar o banco D1 com o nome DB" }, 500);
     await init(env);
-    if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub, accounts: true });
+    if (path === "/api/config" || path === "") return json({ ok: true, publicKey: (await keys(env)).pub, accounts: true, mail: mailReady(env), google: GOOGLE_ID(env) });
     if (path === "/api/data") return dataRoute(req, env);
     if (path.startsWith("/api/auth/")) return authRoute(req, env, path.slice(10));
     if (path === "/api/ai/plan") return aiRoute(req, env, "plan");
@@ -80,7 +80,9 @@ async function init(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS sessions(tok TEXT PRIMARY KEY, uid TEXT, exp INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS udata(uid TEXT PRIMARY KEY, data TEXT, upd INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS attempts(k TEXT PRIMARY KEY, n INTEGER, until INTEGER)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS resets(tok TEXT PRIMARY KEY, uid TEXT, exp INTEGER)"),
   ]);
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN rec TEXT").run(); } catch {}
   ready = true;
 }
 async function getSub(env, id) {
@@ -190,6 +192,67 @@ async function hashPw(env, pw, salt) {
   return b64u(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64u(salt), iterations: ITER }, k, 256));
 }
 const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+/* código de recuperação: 12 letras/números, guardado só como hash */
+const ALPH = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function newCode() { const a = crypto.getRandomValues(new Uint8Array(12)); let c = ""; for (let i = 0; i < 12; i++) { c += ALPH[a[i] % 32]; if (i % 4 === 3 && i < 11) c += "-"; } return c; }
+const normCode = (c) => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+async function setRec(env, id, salt) { const c = newCode(); await env.DB.prepare("UPDATE users SET rec=? WHERE id=?").bind(await hashPw(env, "rec:" + normCode(c), salt), id).run(); return c; }
+/* ---------- e-mail (Brevo ou Resend) ---------- */
+const APP_URL = (env) => String(env.APP_URL || "https://gym.anastazzi.workers.dev").replace(/\/+$/, "");
+const mailReady = (env) => !!(env.MAIL_FROM && (env.BREVO_API_KEY || env.RESEND_API_KEY));
+async function sendMail(env, to, subject, html, text) {
+  const from = String(env.MAIL_FROM), name = String(env.MAIL_NAME || "Treino da semana");
+  let r;
+  if (env.BREVO_API_KEY) {
+    r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ sender: { email: from, name }, to: [{ email: to }], subject, htmlContent: html, textContent: text }) });
+  } else {
+    r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { authorization: "Bearer " + env.RESEND_API_KEY, "content-type": "application/json" }, body: JSON.stringify({ from: `${name} <${from}>`, to: [to], subject, html, text }) });
+  }
+  if (!r.ok) throw new Error("mail " + r.status + " " + (await r.text()).slice(0, 200));
+}
+const escH = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function resetMail(nameU, link) {
+  const n = escH(nameU || "atleta");
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f5f7;font-family:Arial,Helvetica,sans-serif;color:#111827">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f5f7;padding:32px 12px"><tr><td align="center">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;background:#ffffff;border-radius:20px;padding:32px 28px;border:1px solid #e5e7eb">
+<tr><td style="font-size:13px;letter-spacing:2px;color:#2563eb;font-weight:bold;text-transform:uppercase">Treino da semana</td></tr>
+<tr><td style="padding-top:14px;font-size:24px;font-weight:bold;line-height:1.25">Criar uma senha nova</td></tr>
+<tr><td style="padding-top:14px;font-size:16px;line-height:1.55;color:#374151">Olá, ${n}! Recebemos um pedido para trocar a senha da sua conta. Toque no botão abaixo para escolher uma senha nova.</td></tr>
+<tr><td style="padding:26px 0"><a href="${link}" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:bold;font-size:16px;padding:15px 28px;border-radius:999px">Criar senha nova</a></td></tr>
+<tr><td style="font-size:14px;line-height:1.55;color:#6b7280">O link vale por 30 minutos e funciona uma vez só. Se não foi você que pediu, pode ignorar este e-mail: sua senha continua a mesma.</td></tr>
+<tr><td style="padding-top:18px;font-size:12px;line-height:1.5;color:#9ca3af;word-break:break-all">Se o botão não abrir, copie este endereço no navegador:<br>${link}</td></tr>
+</table></td></tr></table></body></html>`;
+  const text = `Olá, ${nameU || "atleta"}!\n\nRecebemos um pedido para trocar a senha da sua conta no Treino da semana.\nAbra este link para escolher uma senha nova (vale por 30 minutos, uma vez só):\n${link}\n\nSe não foi você, ignore este e-mail.`;
+  return { html, text };
+}
+/* ---------- entrar com Google (ID token do Google Identity Services) ---------- */
+const GOOGLE_ID = (env) => env.GOOGLE_CLIENT_ID || "178180897620-gedkvv63ft4jvc4qvtcgmml5r28gdkj6.apps.googleusercontent.com";
+let gCerts = null, gCertsAt = 0;
+async function googleKeys() {
+  if (gCerts && Date.now() - gCertsAt < 3600000) return gCerts;
+  const r = await fetch("https://www.googleapis.com/oauth2/v3/certs");
+  if (!r.ok) throw new Error("certs");
+  gCerts = (await r.json()).keys; gCertsAt = Date.now(); return gCerts;
+}
+const b64uJson = (x) => JSON.parse(new TextDecoder().decode(unb64u(x)));
+async function verifyGoogle(env, idt) {
+  const parts = String(idt || "").split(".");
+  if (parts.length !== 3) throw new Error("token");
+  const head = b64uJson(parts[0]), pay = b64uJson(parts[1]);
+  if (head.alg !== "RS256") throw new Error("alg");
+  let jwk = (await googleKeys()).find((k) => k.kid === head.kid);
+  if (!jwk) { gCerts = null; jwk = (await googleKeys()).find((k) => k.kid === head.kid); }
+  if (!jwk) throw new Error("kid");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, unb64u(parts[2]), te.encode(parts[0] + "." + parts[1]));
+  if (!ok) throw new Error("sig");
+  if (!["accounts.google.com", "https://accounts.google.com"].includes(pay.iss)) throw new Error("iss");
+  if (pay.aud !== GOOGLE_ID(env)) throw new Error("aud");
+  if (!(pay.exp * 1000 > Date.now())) throw new Error("exp");
+  if (!pay.email || pay.email_verified !== true && pay.email_verified !== "true") throw new Error("email");
+  return { email: String(pay.email).toLowerCase(), name: String(pay.given_name || pay.name || "").slice(0, 40) };
+}
 async function newSession(env, uid) {
   const tok = b64u(crypto.getRandomValues(new Uint8Array(32)));
   await env.DB.prepare("INSERT INTO sessions(tok,uid,exp) VALUES(?,?,?)").bind(await sha(tok), uid, Date.now() + 180 * 86400000).run();
@@ -226,6 +289,68 @@ async function authRoute(req, env, route) {
     ]);
     return json({ ok: true });
   }
+  if (route === "recovery") {
+    const uid = await whoami(req, env);
+    if (!uid) return json({ error: "Faça login de novo." }, 401);
+    const u = await env.DB.prepare("SELECT id,salt FROM users WHERE id=?").bind(uid).first();
+    if (!u) return json({ error: "Conta não encontrada." }, 404);
+    return json({ code: await setRec(env, u.id, u.salt) });
+  }
+  if (route === "forgot") {
+    const email = String(b.email || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return json({ error: "Digite um e-mail válido." }, 400);
+    if (!mailReady(env)) return json({ error: "O envio de e-mail ainda não foi configurado no servidor." }, 503);
+    const ip = req.headers.get("cf-connecting-ip") || "x";
+    if (await limited(env, "f:" + email) || await limited(env, "i:" + ip)) return json({ error: "Muitos pedidos. Espere 15 minutos e tente de novo." }, 429);
+    await failed(env, "f:" + email); await failed(env, "i:" + ip);
+    const u = await env.DB.prepare("SELECT id,name FROM users WHERE email=?").bind(email).first();
+    if (u) {
+      const tok = b64u(crypto.getRandomValues(new Uint8Array(32)));
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM resets WHERE uid=? OR exp<?").bind(u.id, Date.now()),
+        env.DB.prepare("INSERT INTO resets(tok,uid,exp) VALUES(?,?,?)").bind(await sha(tok), u.id, Date.now() + 30 * 60000),
+      ]);
+      const m = resetMail(u.name, APP_URL(env) + "/#reset=" + tok);
+      try { await sendMail(env, email, "Crie sua senha nova · Treino da semana", m.html, m.text); }
+      catch (e) { console.log(String(e)); return json({ error: "Não foi possível enviar o e-mail agora. Tente de novo em alguns minutos." }, 502); }
+    }
+    return json({ ok: true });
+  }
+  if (route === "reset-link") {
+    const pw = String(b.password || "");
+    if (pw.length < 6 || pw.length > 128) return json({ error: "A senha precisa ter pelo menos 6 caracteres." }, 400);
+    const ip = req.headers.get("cf-connecting-ip") || "x";
+    if (await limited(env, "i:" + ip)) return json({ error: "Muitas tentativas. Espere 15 minutos e tente de novo." }, 429);
+    const th = await sha(String(b.token || ""));
+    const r = await env.DB.prepare("SELECT uid,exp FROM resets WHERE tok=?").bind(th).first();
+    if (!r || r.exp < Date.now()) { await failed(env, "i:" + ip); return json({ error: "Esse link expirou ou já foi usado. Peça um novo em Esqueci minha senha." }, 400); }
+    const u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(r.uid).first();
+    if (!u) return json({ error: "Conta não encontrada." }, 404);
+    const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET salt=?, hash=? WHERE id=?").bind(salt, await hashPw(env, pw, salt), u.id),
+      env.DB.prepare("DELETE FROM sessions WHERE uid=?").bind(u.id),
+      env.DB.prepare("DELETE FROM resets WHERE uid=?").bind(u.id),
+    ]);
+    const code = await setRec(env, u.id, salt);
+    return json({ token: await newSession(env, u.id), user: { email: u.email, name: u.name }, code });
+  }
+  if (route === "google") {
+    const ip = req.headers.get("cf-connecting-ip") || "x";
+    if (await limited(env, "i:" + ip)) return json({ error: "Muitas tentativas. Espere 15 minutos e tente de novo." }, 429);
+    let g;
+    try { g = await verifyGoogle(env, b.credential); } catch (e) { await failed(env, "i:" + ip); return json({ error: "Não foi possível confirmar sua conta Google. Tente de novo." }, 401); }
+    let u = await env.DB.prepare("SELECT id,email,name FROM users WHERE email=?").bind(g.email).first();
+    let created = false, code;
+    if (!u) {
+      const id = "u" + b64u(crypto.getRandomValues(new Uint8Array(12)));
+      const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
+      const rnd = b64u(crypto.getRandomValues(new Uint8Array(24)));
+      await env.DB.prepare("INSERT INTO users(id,email,name,salt,hash,created) VALUES(?,?,?,?,?,?)").bind(id, g.email, g.name, salt, await hashPw(env, rnd, salt), Date.now()).run();
+      u = { id, email: g.email, name: g.name }; created = true;
+    }
+    return json({ token: await newSession(env, u.id), user: { email: u.email, name: u.name || g.name }, created });
+  }
   if (route === "logout") {
     const m = (req.headers.get("authorization") || "").match(/^Bearer\s+(\S+)$/);
     if (m) await env.DB.prepare("DELETE FROM sessions WHERE tok=?").bind(await sha(m[1])).run();
@@ -243,12 +368,25 @@ async function authRoute(req, env, route) {
     const id = "u" + b64u(crypto.getRandomValues(new Uint8Array(12)));
     const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
     await env.DB.prepare("INSERT INTO users(id,email,name,salt,hash,created) VALUES(?,?,?,?,?,?)").bind(id, email, name, salt, await hashPw(env, pw, salt), Date.now()).run();
-    return json({ token: await newSession(env, id), user: { email, name } });
+    const code = await setRec(env, id, salt);
+    return json({ token: await newSession(env, id), user: { email, name }, code });
   }
   if (route === "login") {
     const u = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(email).first();
     if (!u || !same(await hashPw(env, pw, u.salt), u.hash)) { await failed(env, "e:" + email); await failed(env, "i:" + ip); return json({ error: "E-mail ou senha incorretos." }, 401); }
     return json({ token: await newSession(env, u.id), user: { email: u.email, name: u.name } });
+  }
+  if (route === "reset") {
+    const u = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(email).first();
+    const ok = u && u.rec && same(await hashPw(env, "rec:" + normCode(b.code), u.salt), u.rec);
+    if (!ok) { await failed(env, "e:" + email); await failed(env, "i:" + ip); return json({ error: u && !u.rec ? "Essa conta ainda não tem código de recuperação." : "E-mail ou código de recuperação incorretos." }, 401); }
+    const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET salt=?, hash=? WHERE id=?").bind(salt, await hashPw(env, pw, salt), u.id),
+      env.DB.prepare("DELETE FROM sessions WHERE uid=?").bind(u.id),
+    ]);
+    const code = await setRec(env, u.id, salt);
+    return json({ token: await newSession(env, u.id), user: { email: u.email, name: u.name }, code });
   }
   return json({ error: "rota" }, 404);
 }
@@ -302,7 +440,7 @@ async function aiRoute(req, env, route) {
       return json({ error: "Não deu para transcrever esse áudio. Tente gravar de novo." }, 502);
     }
   }
-  const system = String(b.system || "").slice(0, 16000), prompt = String(b.prompt || "").slice(0, 16000);
+  const system = String(b.system || "").slice(0, 16000), prompt = String(b.prompt || "").slice(0, 60000);
   if (!system || !prompt || !system.includes("Catálogo")) return json({ error: "Pedido inválido" }, 400);
   const images = (Array.isArray(b.images) ? b.images : []).filter((u) => typeof u === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(u) && u.length < 3000000).slice(0, 2);
   const lim = await aiQuota(req, env, "ai", 20, 6);
